@@ -7,15 +7,19 @@ type PutAppendArgs struct {
 	// You'll have to add definitions here.
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
+	ClientId int64
+	Seq      int64
 }
 
 type PutAppendReply struct {
-	Value string
+	Value string //对于append操作，返回旧值
 }
 
 type GetArgs struct {
 	Key string
 	// You'll have to add definitions here.
+	ClientId int64
+	Seq      int64
 }
 
 type GetReply struct {
