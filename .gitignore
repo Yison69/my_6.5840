@@ -1,4 +1,5 @@
 pkg/
 api.key
 .api.key.trimmed
+src/main/mr-out-*
 *-handin.tar.gz
