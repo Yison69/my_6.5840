@@ -351,15 +351,21 @@ func (rf *Raft) StartElection() {
 	rf.mu.Unlock()
 
 	// send RequestVote RPCs to all peers
-	var muVotes sync.Mutex
 	votes := 1
 	majority := len(rf.peers)/2 + 1
-	replyCh := make(chan bool, len(rf.peers)-1)
+	nTargets := len(rf.peers) - 1
+	// buffered channel so goroutines never block on send
+	buf := nTargets
+	if buf < 1 {
+		buf = 1
+	}
+	replyCh := make(chan bool, buf)
 
 	for i := range rf.peers {
 		if i == rf.me {
 			continue
 		}
+		// 异步发送请求投票RPC
 		go func(server int) {
 			args := RequestVoteArgs{
 				Term:         term,
@@ -394,28 +400,47 @@ func (rf *Raft) StartElection() {
 		}(i)
 	}
 
-	// collect replies
-	for i := 0; i < len(rf.peers)-1; i++ {
-		granted := <-replyCh
-		if granted {
-			muVotes.Lock()
-			votes++
-			if votes >= majority {
-				// become leader
-				rf.mu.Lock()
-				if rf.currentTerm == term && rf.state == Candidate {
-					rf.state = Leader
-					// initialize leader state
-					for j := range rf.peers {
-						rf.nextIndex[j] = len(rf.logs)
-						rf.matchIndex[j] = -1
-					}
-				}
-				rf.mu.Unlock()
-				muVotes.Unlock()
-				break
+	// collect replies with a timeout; become leader as soon as we have a majority
+	if votes >= majority {
+		// already have majority (single-node cluster)
+		rf.mu.Lock()
+		if rf.currentTerm == term && rf.state == Candidate {
+			rf.state = Leader
+			for j := range rf.peers {
+				rf.nextIndex[j] = len(rf.logs)
+				rf.matchIndex[j] = -1
 			}
-			muVotes.Unlock()
+		}
+		rf.mu.Unlock()
+		return
+	}
+
+	// wait up to half of a randomized election timeout for replies
+	collectTimeout := randomizedElectionTimeout() / 2
+	received := 0
+	timeout := time.After(collectTimeout)
+	for received < nTargets {
+		select {
+		case granted := <-replyCh:
+			received++
+			if granted {
+				votes++
+				if votes >= majority {
+					rf.mu.Lock()
+					if rf.currentTerm == term && rf.state == Candidate {
+						rf.state = Leader
+						for j := range rf.peers {
+							rf.nextIndex[j] = len(rf.logs)
+							rf.matchIndex[j] = -1
+						}
+					}
+					rf.mu.Unlock()
+					return
+				}
+			}
+		case <-timeout:
+			// collection timeout: end this election attempt
+			return
 		}
 	}
 }
