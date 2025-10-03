@@ -170,7 +170,8 @@ type RequestVoteArgs struct {
 	int Term         //候选人的任期号
 	int CandidateId  //请求选票的候选人的Id
 	int LastLogIndex //候选人最后一个日志条目的索引
-	int LastLogTerm  //候选人最后一个日志条目的任期号
+	int LastLogTerm  //候选人最后一个日志条目的任期号 	//如果候选人的日志至少和接收者一样新，则为真，
+	// 如果任期更大则投票，如果任期相同则比较索引
 }
 
 // example RequestVote RPC reply structure.
@@ -185,6 +186,32 @@ type RequestVoteReply struct {
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// 1. 候选人的任期号小于当前任期号，拒绝投票
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		reply.VoteGranted = false
+		return
+	}
+	// 2. 候选人的日志至少和接收者一样新，投票给候选人
+	if args.LastLogTerm < rf.log[len(rf.log)-1].Term ||
+		(args.LastLogTerm == rf.log[len(rf.log)-1].Term && args.LastLogIndex < len(rf.log)-1) {
+		reply.Term = rf.currentTerm
+		reply.VoteGranted = false
+		return
+	}
+	// 3. 否则，投票给候选人
+	reply.Term = rf.currentTerm
+	reply.VoteGranted = true
+	rf.votedFor = args.CandidateId
+	// 重置选举计时器
+	rf.electionTimer.Reset(randomizedElectionTimeout())
+	// 持久化投票信息 3C
+	rf.persist()
+	return
+
 }
 
 // example code to send a RequestVote RPC to a server.
