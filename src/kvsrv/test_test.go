@@ -24,12 +24,14 @@ type OpLog struct {
 	sync.Mutex
 }
 
+// append an operation to the log
 func (log *OpLog) Append(op porcupine.Operation) {
 	log.Lock()
 	defer log.Unlock()
 	log.operations = append(log.operations, op)
 }
 
+// return a copy of the log
 func (log *OpLog) Read() []porcupine.Operation {
 	log.Lock()
 	defer log.Unlock()

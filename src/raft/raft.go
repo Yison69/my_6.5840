@@ -65,18 +65,25 @@ type Raft struct {
 	//这些状态必须写入到磁盘或其他稳定存储中，以在节点崩溃重启后恢复
 	currentTerm int        //最新的任期号
 	votedFor    int        //当前任期内收到选票的候选人的Id，如果没有投票则为-1
-	log         []LogEntry //日志条目;每个条目包含一个命令和任期号
+	logs        []LogEntry //日志条目;每个条目包含一个命令和任期号
 
 	// Volatile state on all servers
 	//这些状态可以在重启后重新初始化
-	commitIndex int //已知被提交的最高日志条目的索引
-	lastApplied int //已被应用到状态机的最高日志条目的索引
-	// current role of this server
-	state State // 当前节点的状态/角色
+	commitIndex int   //已知被提交的最高日志条目的索引
+	lastApplied int   //已被应用到状态机的最高日志条目的索引
+	state       State // 当前节点的状态/角色
 
 	// Volatile state on leaders
-	nextIndex  []int
-	matchIndex []int
+	//只有当服务器是 Leader 时才需要维护
+	nextIndex  []int //对于每个服务器，要发送到该服务器的下一个日志条目的索引
+	matchIndex []int //对于每个服务器，已知已被复制到该服务器的最高日志条目的索引
+
+	//******计时器与通道***********
+	//为了处理异步事件和超时，Raft 结构体需要管理以下机制
+	electionTimer  *time.Timer   //选举计时器，用于触发选举
+	heartbeatTimer *time.Timer   //心跳计时器，用于保持与Leader的联系
+	applyCh        chan ApplyMsg //用于将已提交的日志条目应用到状态机的通道
+	stopCh         chan struct{} //用于停止Raft服务器的通道
 }
 
 // State represents the role of a Raft peer.
@@ -104,7 +111,8 @@ func (rf *Raft) GetState() (int, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	term = rf.currentTerm
-	isleader = (rf.state == Leader)
+	isleader = rf.state == Leader
+
 	return term, isleader
 }
 
@@ -128,7 +136,7 @@ func (rf *Raft) persist() {
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
-	if len(data) < 1 { // bootstrap without any state?
+	if data == nil || len(data) < 1 { // bootstrap without any state?
 		return
 	}
 	// Your code here (3C).
@@ -250,12 +258,44 @@ func (rf *Raft) ticker() {
 
 		// Your code here (3A)
 		// Check if a leader election should be started.
+		select {
+		case <-rf.electionTimer.C:
+			// 选举超时，启动新一轮选举
+			rf.StartElection()
+		default:
+			// 其他情况，继续等待
+		}
 
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
 		ms := 50 + (rand.Int63() % 300)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
+}
+func (rf *Raft) StartElection() {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.currentTerm++     //任期号加1
+	rf.state = Candidate //变为候选人
+	rf.votedFor = rf.me  //投票给自己
+	rf.persist()         //持久化来保存新的任期和投票信息
+	//重置选举计时器
+	rf.electionTimer.Reset(randomizedElectionTimeout())
+
+	// 发送投票请求
+	go rf.sendRequestVote(rf.me, &RequestVoteArgs{
+		Term: rf.currentTerm,
+	}, &RequestVoteReply{})
+}
+
+// randomizedElectionTimeout 返回一个随机的选举超时时间。
+// 范围应大于 Leader 的心跳间隔，例如 200ms 到 400ms 之间。
+func randomizedElectionTimeout() time.Duration {
+	// 确保随机性，避免多个节点同时超时
+	const min = 200
+	const max = 400
+	// rand.Int63() % (max - min) + min
+	return time.Duration(min+(rand.Int63()%(max-min))) * time.Millisecond
 }
 
 // the service or tester wants to create a Raft server. the ports
@@ -269,20 +309,30 @@ func (rf *Raft) ticker() {
 // for any long-running work.
 func Make(peers []*labrpc.ClientEnd, me int,
 	persister *Persister, applyCh chan ApplyMsg) *Raft {
-	rf := &Raft{}
-	rf.peers = peers
-	rf.persister = persister
-	rf.me = me
+	rf := &Raft{
+		peers:     peers,
+		persister: persister,
+		me:        me,
+		dead:      0,
+
+		currentTerm: 0,
+		state:       Follower,
+		votedFor:    -1,
+		logs:        make([]LogEntry, 0),
+
+		commitIndex: 0,
+		lastApplied: 0,
+		applyCh:     applyCh,
+		stopCh:      make(chan struct{}),
+
+		matchIndex: make([]int, len(peers)),
+		nextIndex:  make([]int, len(peers)),
+
+		electionTimer:  time.NewTimer(randomizedElectionTimeout()),
+		heartbeatTimer: time.NewTimer(100 * time.Millisecond),
+	}
 
 	// Your initialization code here (3A, 3B, 3C).
-	rf.mu.Lock()
-	rf.currentTerm = 0
-	rf.votedFor = -1
-	rf.log = make([]LogEntry, 0)
-	rf.commitIndex = 0
-	rf.lastApplied = 0
-	rf.state = Follower
-	rf.mu.Unlock()
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
