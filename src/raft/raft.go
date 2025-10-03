@@ -167,10 +167,10 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
-	int Term         //候选人的任期号
-	int CandidateId  //请求选票的候选人的Id
-	int LastLogIndex //候选人最后一个日志条目的索引
-	int LastLogTerm  //候选人最后一个日志条目的任期号 	//如果候选人的日志至少和接收者一样新，则为真，
+	Term         int //候选人的任期号
+	CandidateId  int //请求选票的候选人的Id
+	LastLogIndex int //候选人最后一个日志条目的索引
+	LastLogTerm  int //候选人最后一个日志条目的任期号 	//如果候选人的日志至少和接收者一样新，则为真，
 	// 如果任期更大则投票，如果任期相同则比较索引
 }
 
@@ -178,8 +178,8 @@ type RequestVoteArgs struct {
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (3A).
-	int  Term        //当前任期号，以便候选人更新自己的任期号
-	bool VoteGranted //候选人赢得了此张选票时为真
+	Term        int  //当前任期号，以便候选人更新自己的任期号
+	VoteGranted bool //候选人赢得了此张选票时为真
 
 }
 
@@ -195,21 +195,45 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		reply.VoteGranted = false
 		return
 	}
-	// 2. 候选人的日志至少和接收者一样新，投票给候选人
-	if args.LastLogTerm < rf.log[len(rf.log)-1].Term ||
-		(args.LastLogTerm == rf.log[len(rf.log)-1].Term && args.LastLogIndex < len(rf.log)-1) {
+
+	// If candidate's term is newer, update own term and convert to follower
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+		rf.state = Follower
+		// persist would be called here in full implementation
+	}
+	// 2. 比较日志新旧：先计算本地最后一个日志的 index/term（小心空日志）
+	lastIndex := -1
+	lastTerm := 0
+	if len(rf.logs) > 0 {
+		lastIndex = len(rf.logs) - 1
+		lastTerm = rf.logs[lastIndex].Term
+	}
+	// If candidate's log is older, reject
+	if args.LastLogTerm < lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex < lastIndex) {
 		reply.Term = rf.currentTerm
 		reply.VoteGranted = false
 		return
 	}
-	// 3. 否则，投票给候选人
+
+	// Only grant vote if haven't voted this term or already voted for this candidate
+	if rf.votedFor == -1 || rf.votedFor == args.CandidateId {
+		reply.Term = rf.currentTerm
+		reply.VoteGranted = true
+		rf.votedFor = args.CandidateId
+		// reset election timer
+		if rf.electionTimer != nil {
+			rf.electionTimer.Reset(randomizedElectionTimeout())
+		}
+		// persist voting info in full implementation
+		// rf.persist()
+		return
+	}
+
+	// otherwise, reject
 	reply.Term = rf.currentTerm
-	reply.VoteGranted = true
-	rf.votedFor = args.CandidateId
-	// 重置选举计时器
-	rf.electionTimer.Reset(randomizedElectionTimeout())
-	// 持久化投票信息 3C
-	rf.persist()
+	reply.VoteGranted = false
 	return
 
 }
@@ -307,19 +331,93 @@ func (rf *Raft) ticker() {
 	}
 }
 func (rf *Raft) StartElection() {
+	// Start a new election
 	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	rf.currentTerm++     //任期号加1
-	rf.state = Candidate //变为候选人
-	rf.votedFor = rf.me  //投票给自己
-	rf.persist()         //持久化来保存新的任期和投票信息
-	//重置选举计时器
-	rf.electionTimer.Reset(randomizedElectionTimeout())
+	rf.currentTerm++
+	rf.state = Candidate
+	rf.votedFor = rf.me
+	term := rf.currentTerm
+	// compute last log index/term
+	lastIndex := -1
+	lastTerm := 0
+	if len(rf.logs) > 0 {
+		lastIndex = len(rf.logs) - 1
+		lastTerm = rf.logs[lastIndex].Term
+	}
+	// reset election timer
+	if rf.electionTimer != nil {
+		rf.electionTimer.Reset(randomizedElectionTimeout())
+	}
+	rf.mu.Unlock()
 
-	// 发送投票请求
-	go rf.sendRequestVote(rf.me, &RequestVoteArgs{
-		Term: rf.currentTerm,
-	}, &RequestVoteReply{})
+	// send RequestVote RPCs to all peers
+	var muVotes sync.Mutex
+	votes := 1
+	majority := len(rf.peers)/2 + 1
+	replyCh := make(chan bool, len(rf.peers)-1)
+
+	for i := range rf.peers {
+		if i == rf.me {
+			continue
+		}
+		go func(server int) {
+			args := RequestVoteArgs{
+				Term:         term,
+				CandidateId:  rf.me,
+				LastLogIndex: lastIndex,
+				LastLogTerm:  lastTerm,
+			}
+			var reply RequestVoteReply
+			ok := rf.sendRequestVote(server, &args, &reply)
+			if !ok {
+				replyCh <- false
+				return
+			}
+			rf.mu.Lock()
+			// if reply term is greater, step down
+			if reply.Term > rf.currentTerm {
+				rf.currentTerm = reply.Term
+				rf.state = Follower
+				rf.votedFor = -1
+				// rf.persist()
+				rf.mu.Unlock()
+				replyCh <- false
+				return
+			}
+			rf.mu.Unlock()
+
+			if reply.VoteGranted {
+				replyCh <- true
+			} else {
+				replyCh <- false
+			}
+		}(i)
+	}
+
+	// collect replies
+	for i := 0; i < len(rf.peers)-1; i++ {
+		granted := <-replyCh
+		if granted {
+			muVotes.Lock()
+			votes++
+			if votes >= majority {
+				// become leader
+				rf.mu.Lock()
+				if rf.currentTerm == term && rf.state == Candidate {
+					rf.state = Leader
+					// initialize leader state
+					for j := range rf.peers {
+						rf.nextIndex[j] = len(rf.logs)
+						rf.matchIndex[j] = -1
+					}
+				}
+				rf.mu.Unlock()
+				muVotes.Unlock()
+				break
+			}
+			muVotes.Unlock()
+		}
+	}
 }
 
 // randomizedElectionTimeout 返回一个随机的选举超时时间。
