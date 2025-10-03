@@ -167,12 +167,19 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
+	int Term         //候选人的任期号
+	int CandidateId  //请求选票的候选人的Id
+	int LastLogIndex //候选人最后一个日志条目的索引
+	int LastLogTerm  //候选人最后一个日志条目的任期号
 }
 
 // example RequestVote RPC reply structure.
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (3A).
+	int  Term        //当前任期号，以便候选人更新自己的任期号
+	bool VoteGranted //候选人赢得了此张选票时为真
+
 }
 
 // example RequestVote RPC handler.
