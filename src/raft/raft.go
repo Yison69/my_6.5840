@@ -304,6 +304,19 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	isLeader := true
 
 	// Your code here (3B).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// 1. 检查是否是leader
+	if rf.state != Leader {
+		isLeader = false
+		return index, term, isLeader
+	}
+	// 2. 追加日志
+	index = len(rf.logs)
+	term = rf.currentTerm
+	rf.logs = append(rf.logs, LogEntry{Term: term, Command: command})
+	//for lab3C:
+	//rf.persist() // 持久化日志 for lab3C// 注意：Raft 论文中的日志索引从 1 开始，而 Go 的切片从 0 开始。// 这里返回的 index 需要是基于 1 的。
 
 	return index, term, isLeader
 }
