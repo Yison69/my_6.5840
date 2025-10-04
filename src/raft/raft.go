@@ -183,6 +183,22 @@ type RequestVoteReply struct {
 
 }
 
+// AppendEntries RPC arguments structure.3B
+type AppendEntriesArgs struct {
+	Term         int        // Leader's term
+	LeaderId     int        // so follower can redirect clients
+	PrevLogIndex int        // index of log entry immediately preceding new ones
+	PrevLogTerm  int        // term of prevLogIndex entry
+	Entries      []LogEntry // log entries to store (empty for heartbeat)
+	LeaderCommit int        // leader's commitIndex
+}
+
+// AppendEntries RPC reply structure.3B
+type AppendEntriesReply struct {
+	Term    int  // currentTerm, for leader to update itself
+	Success bool // true if follower contained entry matching prevLogIndex and prevLogTerm
+}
+
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
@@ -353,7 +369,7 @@ func (rf *Raft) StartElection() {
 	// send RequestVote RPCs to all peers
 	votes := 1
 	majority := len(rf.peers)/2 + 1
-	nTargets := len(rf.peers) - 1
+	nTargets := len(rf.peers) - 1 // 目标服务器数量，不包括自己
 	// buffered channel so goroutines never block on send
 	buf := nTargets
 	if buf < 1 {
