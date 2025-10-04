@@ -74,9 +74,9 @@ type Raft struct {
 	state       State // 当前节点的状态/角色
 
 	// Volatile state on leaders
-	//只有当服务器是 Leader 时才需要维护
-	nextIndex  []int //对于每个服务器，要发送到该服务器的下一个日志条目的索引
-	matchIndex []int //对于每个服务器，已知已被复制到该服务器的最高日志条目的索引
+	//只有当服务器是 Leader 时才需要维护 nextIndex[i]表示第i个服务器的下一个日志条目的索引
+	nextIndex  []int //对于每个服务器，要发送到该服务器的下一个日志条目的索引 //初始化为 leader 最后一个日志索引 + 1,因为论文中索引从 1 开始
+	matchIndex []int //对于每个服务器，已知已被复制到该服务器的最高日志条目的索引 //初始化为 0，单调递增。所以nextIndex为len(logs) + 1
 
 	//******计时器与通道***********
 	//为了处理异步事件和超时，Raft 结构体需要管理以下机制
@@ -185,9 +185,10 @@ type RequestVoteReply struct {
 
 // AppendEntries RPC arguments structure.3B
 type AppendEntriesArgs struct {
-	Term         int        // Leader's term
-	LeaderId     int        // so follower can redirect clients
-	PrevLogIndex int        // index of log entry immediately preceding new ones
+	Term         int // Leader's term
+	LeaderId     int // so follower can redirect clients
+	PrevLogIndex int // index of log entry immediately preceding new ones紧接在新日志条目之前的日志条目的索引
+	//PrevLogIndex = nextIndex - 1
 	PrevLogTerm  int        // term of prevLogIndex entry
 	Entries      []LogEntry // log entries to store (empty for heartbeat)
 	LeaderCommit int        // leader's commitIndex
@@ -321,6 +322,52 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	return index, term, isLeader
 }
 
+// Follower's AppendEntries RPC handler.3B
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// 1. 任期号小于当前任期号，拒绝
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		reply.Success = false
+		return
+	}
+	// 任何时候收到来自合法 Leader（Term 不小于自己）的 RPC，都重置选举计时器
+	rf.electionTimer.Reset(randomizedElectionTimeout())
+	// 2. 如果收到的任期号大于当前任期号，更新当前任期号并转换为跟随者
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		rf.votedFor = -1
+		rf.state = Follower
+		// persist would be called here in full implementation
+		//rf.persist() //for lab3C
+	}
+	// 3. 如果日志在 prevLogIndex 位置的任期号与 prevLogTerm 不匹配，拒绝
+	if args.PrevLogIndex >= len(rf.logs) || rf.logs[args.PrevLogIndex].Term != args.PrevLogTerm {
+		reply.Term = rf.currentTerm
+		reply.Success = false
+		return
+	}
+	// 4. 如果日志在 prevLogIndex 位置的任期号与 prevLogTerm 匹配，
+	// 则删除 prevLogIndex 位置后的所有日志，
+	// 并将 args.Log 中的日志追加到日志中
+	if args.PrevLogIndex < len(rf.logs)-1 {
+		rf.logs = rf.logs[:args.PrevLogIndex+1]
+	}
+	rf.logs = append(rf.logs, args.Entries...)
+	// 5. 如果 leaderCommit > commitIndex，则将 commitIndex 更新为
+	// leaderCommit 和最后一个新日志条目索引中的较小值
+	if args.LeaderCommit > rf.commitIndex {
+		rf.commitIndex = min(args.LeaderCommit, len(rf.logs)-1)
+	}
+	//for lab3C:
+	//rf.persist() // 持久化日志 for lab3C
+	reply.Term = rf.currentTerm
+	reply.Success = true
+	return
+
+}
+
 // the tester doesn't halt goroutines created by Raft after each test,
 // but it does call the Kill() method. your code can use killed() to
 // check whether Kill() has been called. the use of atomic avoids the
@@ -340,6 +387,7 @@ func (rf *Raft) killed() bool {
 	return z == 1
 }
 
+// 3A
 func (rf *Raft) ticker() {
 	for rf.killed() == false {
 
@@ -359,6 +407,8 @@ func (rf *Raft) ticker() {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
+
+// 3A
 func (rf *Raft) StartElection() {
 	// Start a new election
 	rf.mu.Lock()
@@ -459,8 +509,8 @@ func (rf *Raft) StartElection() {
 					if rf.currentTerm == term && rf.state == Candidate {
 						rf.state = Leader
 						for j := range rf.peers {
-							rf.nextIndex[j] = len(rf.logs)
-							rf.matchIndex[j] = -1
+							rf.nextIndex[j] = len(rf.logs) + 1 //+1 because Raft paper log index starts at 1
+							rf.matchIndex[j] = 0               //这是表示第j个服务器还没有复制任何日志
 						}
 					}
 					rf.mu.Unlock()
