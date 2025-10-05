@@ -19,6 +19,7 @@ package raft
 
 import (
 	//	"bytes"
+	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,106 @@ type ApplyMsg struct {
 	Snapshot      []byte
 	SnapshotTerm  int
 	SnapshotIndex int
+}
+
+// randomizedElectionTimeout 返回一个随机的选举超时时间。
+// 范围应大于 Leader 的心跳间隔，例如 200ms 到 400ms 之间。
+func randomizedElectionTimeout() time.Duration {
+	// 确保随机性，避免多个节点同时超时
+	const min = 200
+	const max = 400
+	// rand.Int63() % (max - min) + min
+	return time.Duration(min+(rand.Int63()%(max-min))) * time.Millisecond
+}
+
+// small helper for older Go versions
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// the service or tester wants to create a Raft server. the ports
+// of all the Raft servers (including this one) are in peers[]. this
+// server's port is peers[me]. all the servers' peers[] arrays
+// have the same order. persister is a place for this server to
+// save its persistent state, and also initially holds the most
+// recent saved state, if any. applyCh is a channel on which the
+// tester or service expects Raft to send ApplyMsg messages.
+// Make() must return quickly, so it should start goroutines
+// for any long-running work.
+func Make(peers []*labrpc.ClientEnd, me int,
+	persister *Persister, applyCh chan ApplyMsg) *Raft {
+	rf := &Raft{
+		peers:     peers,
+		persister: persister,
+		me:        me,
+		dead:      0,
+
+		currentTerm: 0,
+		state:       Follower,
+		votedFor:    -1,
+		// initialize logs with a dummy entry at index 0 so log indices are 1-based
+		logs: []LogEntry{{Command: nil, Term: 0}},
+
+		commitIndex: 0,
+		lastApplied: 0,
+		applyCh:     applyCh,
+		stopCh:      make(chan struct{}),
+
+		matchIndex:     make([]int, len(peers)),
+		nextIndex:      make([]int, len(peers)),
+		lastAppendTime: make([]time.Time, len(peers)),
+
+		electionTimer:  time.NewTimer(randomizedElectionTimeout()),
+		heartbeatTimer: time.NewTimer(100 * time.Millisecond),
+	}
+
+	// Your initialization code here (3A, 3B, 3C).
+
+	// initialize from state persisted before a crash
+	rf.readPersist(persister.ReadRaftState())
+
+	// initialize nextIndex/matchIndex defaults
+	for j := range rf.peers {
+		rf.nextIndex[j] = len(rf.logs) // next index to send is end of log (1)
+		rf.matchIndex[j] = 0
+	}
+
+	// start ticker goroutine to start elections
+	go rf.ticker()
+
+	// start applier goroutine: apply committed entries to state machine in order
+	go func() {
+		for {
+			select {
+			case <-rf.stopCh:
+				return
+			default:
+				rf.mu.Lock()
+				for rf.lastApplied < rf.commitIndex {
+					rf.lastApplied++
+					msg := ApplyMsg{CommandValid: true, Command: rf.logs[rf.lastApplied].Command, CommandIndex: rf.lastApplied}
+					rf.mu.Unlock()
+					rf.applyCh <- msg
+					rf.mu.Lock()
+				}
+				rf.mu.Unlock()
+				// small sleep to avoid busy loop
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+
+	return rf
 }
 
 // A Go object implementing a single Raft peer.
@@ -84,6 +185,7 @@ type Raft struct {
 	heartbeatTimer *time.Timer   //心跳计时器，用于保持与Leader的联系
 	applyCh        chan ApplyMsg //用于将已提交的日志条目应用到状态机的通道
 	stopCh         chan struct{} //用于停止Raft服务器的通道
+	lastAppendTime []time.Time   // last time we sent a full AppendEntries with entries to a follower
 }
 
 // State represents the role of a Raft peer.
@@ -316,6 +418,27 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	index = len(rf.logs)
 	term = rf.currentTerm
 	rf.logs = append(rf.logs, LogEntry{Term: term, Command: command})
+	// leader's own matchIndex/nextIndex should reflect the appended entry
+	if rf.state == Leader {
+		rf.matchIndex[rf.me] = len(rf.logs) - 1
+		rf.nextIndex[rf.me] = len(rf.logs)
+	}
+
+	// Replication is handled by the leader's periodic ticker goroutine.
+	// Start() only appends the command to the log and updates leader's local
+	// bookkeeping. The ticker will take care of sending AppendEntries and
+	// retrying as needed, which avoids duplicate sends and reduces RPCs.
+
+	// Replication will be handled by the ticker goroutine. Reset the heartbeat
+	// timer so the ticker will send AppendEntries (missing suffixes or
+	// heartbeats) promptly. This avoids duplicated full-suffix RPCs caused by
+	// both Start() and ticker sending the same entries.
+	if rf.state == Leader {
+		if rf.heartbeatTimer != nil {
+			// schedule heartbeat to run very soon
+			rf.heartbeatTimer.Reset(10 * time.Millisecond)
+		}
+	}
 	//for lab3C:
 	//rf.persist() // 持久化日志 for lab3C// 注意：Raft 论文中的日志索引从 1 开始，而 Go 的切片从 0 开始。// 这里返回的 index 需要是基于 1 的。
 
@@ -326,6 +449,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+	fmt.Printf("[AppendEntries handler] server=%d receive from leader=%d term=%d PrevLogIndex=%d PrevLogTerm=%d entries=%d commit=%d localTerm=%d\n", rf.me, args.LeaderId, args.Term, args.PrevLogIndex, args.PrevLogTerm, len(args.Entries), args.LeaderCommit, rf.currentTerm)
 	// 1. 任期号小于当前任期号，拒绝
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
@@ -413,7 +537,12 @@ func (rf *Raft) ticker() {
 			// 心跳超时，只有 Leader 会发送心跳
 			if rf.state == Leader {
 				// 发送心跳
+				// Reset election timer to avoid leader starting an election while sending heartbeats
+				if rf.electionTimer != nil {
+					rf.electionTimer.Reset(randomizedElectionTimeout())
+				}
 				// For each follower, send an empty AppendEntries as a heartbeat.
+				hbInterval := 100 * time.Millisecond
 				for i := range rf.peers {
 					if i == rf.me {
 						continue
@@ -433,17 +562,44 @@ func (rf *Raft) ticker() {
 					var prevIndex int
 					var prevTerm int
 					var entries []LogEntry
-					if nextIdx <= leaderLastIndex {
-						// follower is missing entries -> send log suffix starting at nextIdx
-						prevIndex = nextIdx - 1
-						if prevIndex >= 0 {
+					// Decide per-follower whether to send missing log suffix or an empty heartbeat.
+					// If follower's nextIndex is behind leader's last index, send the missing entries
+					// starting at nextIndex; otherwise send an empty heartbeat (no entries).
+					if rf.nextIndex[i] < len(rf.logs) {
+						// follower is behind, send suffix starting at nextIndex[i]
+						if rf.nextIndex[i] < 1 {
+							rf.nextIndex[i] = 1
+						}
+						prevIndex = rf.nextIndex[i] - 1
+						if prevIndex < 0 {
+							prevIndex = 0
+						}
+						if prevIndex < len(rf.logs) {
 							prevTerm = rf.logs[prevIndex].Term
 						} else {
 							prevTerm = 0
 						}
-						entries = append([]LogEntry{}, rf.logs[nextIdx:]...)
+						// throttle repeated full-suffix sends: if we recently sent a full
+						// AppendEntries to this follower, skip sending the full suffix
+						// here and send an empty heartbeat instead. This avoids duplicate
+						// large RPCs when Start() also proactively pushes entries.
+						if time.Since(rf.lastAppendTime[i]) < hbInterval {
+							// send empty heartbeat instead
+							prevIndex = leaderLastIndex
+							if prevIndex >= 0 {
+								prevTerm = rf.logs[prevIndex].Term
+							} else {
+								prevTerm = 0
+							}
+							entries = []LogEntry{}
+						} else {
+							// entries are the suffix that follower needs
+							entries = append([]LogEntry{}, rf.logs[prevIndex+1:]...)
+							// record that we're sending a full AppendEntries now
+							rf.lastAppendTime[i] = time.Now()
+						}
 					} else {
-						// follower is up-to-date, send heartbeat (empty entries)
+						// follower is up-to-date; send an empty heartbeat to maintain authority
 						prevIndex = leaderLastIndex
 						if prevIndex >= 0 {
 							prevTerm = rf.logs[prevIndex].Term
@@ -462,13 +618,14 @@ func (rf *Raft) ticker() {
 					}
 					rf.mu.Unlock()
 					// send asynchronously so leader isn't blocked by a slow follower
-					go func(server int, args AppendEntriesArgs, sentNextIdx int) {
+					go func(server int, args AppendEntriesArgs, sentNext int) {
 						var reply AppendEntriesReply
 						ok := rf.sendAppendEntries(server, &args, &reply)
 						if !ok {
 							return
 						}
 						rf.mu.Lock()
+						defer rf.mu.Unlock()
 						// If follower's term is newer, step down
 						if reply.Term > rf.currentTerm {
 							rf.currentTerm = reply.Term
@@ -477,27 +634,23 @@ func (rf *Raft) ticker() {
 							if rf.electionTimer != nil {
 								rf.electionTimer.Reset(randomizedElectionTimeout())
 							}
-							rf.mu.Unlock()
 							return
 						}
 
-						var applyMsgs []ApplyMsg
 						if reply.Success {
-							// if we sent entries, advance nextIndex/matchIndex
-							if len(args.Entries) > 0 {
-								newNext := sentNextIdx + len(args.Entries)
-								if newNext > rf.nextIndex[server] {
-									rf.nextIndex[server] = newNext
-								}
-								rf.matchIndex[server] = rf.nextIndex[server] - 1
+							// compute match and next indices based on what was sent
+							newMatch := args.PrevLogIndex + len(args.Entries)
+							if newMatch > rf.matchIndex[server] {
+								rf.matchIndex[server] = newMatch
 							}
+							rf.nextIndex[server] = rf.matchIndex[server] + 1
+
 							// Try to advance commitIndex: find N > commitIndex such that a majority have matchIndex >= N
 							for N := len(rf.logs) - 1; N > rf.commitIndex; N-- {
-								// Only consider entries from current term
 								if rf.logs[N].Term != rf.currentTerm {
 									continue
 								}
-								count := 1 // leader itself
+								count := 1
 								for peer := range rf.peers {
 									if peer == rf.me {
 										continue
@@ -508,26 +661,16 @@ func (rf *Raft) ticker() {
 								}
 								majority := len(rf.peers)/2 + 1
 								if count >= majority {
-									// collect apply messages for newly committed entries
-									for i := rf.lastApplied + 1; i <= N; i++ {
-										rf.lastApplied = i
-										applyMsgs = append(applyMsgs, ApplyMsg{CommandValid: true, Command: rf.logs[i].Command, CommandIndex: i})
-									}
 									rf.commitIndex = N
 									break
 								}
 							}
 						} else {
-							// follower rejected due to log inconsistency: back off nextIndex and retry later
-							rf.nextIndex[server] = max(1, rf.nextIndex[server]-1)
+							// follower rejected due to log inconsistency: back off nextIndex
+							if rf.nextIndex[server] > 1 {
+								rf.nextIndex[server] = rf.nextIndex[server] - 1
+							}
 						}
-						rf.mu.Unlock()
-
-						// send apply messages in-order without holding rf.mu
-						for _, m := range applyMsgs {
-							rf.applyCh <- m
-						}
-						return
 					}(i, args, nextIdx)
 				}
 				//AppendEntries RPCs 已经实现了重置选举计时器的功能
@@ -538,9 +681,8 @@ func (rf *Raft) ticker() {
 			// 其他情况，继续等待
 		}
 
-		// pause for a random amount of time between 50 and 350
-		// milliseconds.
-		ms := 50 + (rand.Int63() % 300)
+		// pause briefly to avoid busy loop; keep small so heartbeats and elections fire promptly
+		ms := 10 + (rand.Int63() % 20)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
@@ -549,6 +691,7 @@ func (rf *Raft) ticker() {
 func (rf *Raft) StartElection() {
 	// Start a new election
 	rf.mu.Lock()
+	fmt.Printf("[StartElection] server=%d starting election (was state=%d term=%d)\n", rf.me, rf.state, rf.currentTerm)
 	rf.currentTerm++
 	rf.state = Candidate
 	rf.votedFor = rf.me
@@ -622,10 +765,14 @@ func (rf *Raft) StartElection() {
 		rf.mu.Lock()
 		if rf.currentTerm == term && rf.state == Candidate {
 			rf.state = Leader
+			fmt.Printf("[StartElection] server=%d became leader term=%d\n", rf.me, rf.currentTerm)
 			for j := range rf.peers {
 				rf.nextIndex[j] = len(rf.logs)
-				rf.matchIndex[j] = -1
+				rf.matchIndex[j] = 0
 			}
+			// leader knows it has all entries up to end of log
+			rf.matchIndex[rf.me] = len(rf.logs) - 1
+			rf.nextIndex[rf.me] = len(rf.logs)
 			// reset heartbeat timer when becoming leader
 			if rf.heartbeatTimer != nil {
 				rf.heartbeatTimer.Reset(100 * time.Millisecond)
@@ -651,8 +798,11 @@ func (rf *Raft) StartElection() {
 						rf.state = Leader
 						for j := range rf.peers {
 							rf.nextIndex[j] = len(rf.logs)
-							rf.matchIndex[j] = -1
+							rf.matchIndex[j] = 0
 						}
+						// leader knows it has all entries up to end of log
+						rf.matchIndex[rf.me] = len(rf.logs) - 1
+						rf.nextIndex[rf.me] = len(rf.logs)
 						if rf.heartbeatTimer != nil {
 							rf.heartbeatTimer.Reset(100 * time.Millisecond)
 						}
@@ -666,81 +816,7 @@ func (rf *Raft) StartElection() {
 			return
 		}
 	}
-}
 
-// randomizedElectionTimeout 返回一个随机的选举超时时间。
-// 范围应大于 Leader 的心跳间隔，例如 200ms 到 400ms 之间。
-func randomizedElectionTimeout() time.Duration {
-	// 确保随机性，避免多个节点同时超时
-	const min = 200
-	const max = 400
-	// rand.Int63() % (max - min) + min
-	return time.Duration(min+(rand.Int63()%(max-min))) * time.Millisecond
-}
+	// end of StartElection
 
-// small helper for older Go versions
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// the service or tester wants to create a Raft server. the ports
-// of all the Raft servers (including this one) are in peers[]. this
-// server's port is peers[me]. all the servers' peers[] arrays
-// have the same order. persister is a place for this server to
-// save its persistent state, and also initially holds the most
-// recent saved state, if any. applyCh is a channel on which the
-// tester or service expects Raft to send ApplyMsg messages.
-// Make() must return quickly, so it should start goroutines
-// for any long-running work.
-func Make(peers []*labrpc.ClientEnd, me int,
-	persister *Persister, applyCh chan ApplyMsg) *Raft {
-	rf := &Raft{
-		peers:     peers,
-		persister: persister,
-		me:        me,
-		dead:      0,
-
-		currentTerm: 0,
-		state:       Follower,
-		votedFor:    -1,
-		// initialize logs with a dummy entry at index 0 so log indices are 1-based
-		logs: []LogEntry{{Command: nil, Term: 0}},
-
-		commitIndex: 0,
-		lastApplied: 0,
-		applyCh:     applyCh,
-		stopCh:      make(chan struct{}),
-
-		matchIndex: make([]int, len(peers)),
-		nextIndex:  make([]int, len(peers)),
-
-		electionTimer:  time.NewTimer(randomizedElectionTimeout()),
-		heartbeatTimer: time.NewTimer(100 * time.Millisecond),
-	}
-
-	// Your initialization code here (3A, 3B, 3C).
-
-	// initialize from state persisted before a crash
-	rf.readPersist(persister.ReadRaftState())
-
-	// initialize nextIndex/matchIndex defaults
-	for j := range rf.peers {
-		rf.nextIndex[j] = len(rf.logs) // next index to send is end of log (1)
-		rf.matchIndex[j] = 0
-	}
-
-	// start ticker goroutine to start elections
-	go rf.ticker()
-
-	return rf
 }
