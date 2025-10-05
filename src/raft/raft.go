@@ -343,16 +343,24 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		//rf.persist() //for lab3C
 	}
 	// 3. 如果日志在 prevLogIndex 位置的任期号与 prevLogTerm 不匹配，拒绝
-	if args.PrevLogIndex >= len(rf.logs) || rf.logs[args.PrevLogIndex].Term != args.PrevLogTerm {
+	if args.PrevLogIndex >= len(rf.logs) {
+		// follower's log is too short to contain prevLogIndex
 		reply.Term = rf.currentTerm
 		reply.Success = false
 		return
 	}
+	if args.PrevLogIndex >= 0 {
+		if rf.logs[args.PrevLogIndex].Term != args.PrevLogTerm {
+			reply.Term = rf.currentTerm
+			reply.Success = false
+			return
+		}
+	}
 	// 4. 如果日志在 prevLogIndex 位置的任期号与 prevLogTerm 匹配，
 	// 则删除 prevLogIndex 位置后的所有日志，
 	// 并将 args.Log 中的日志追加到日志中
-	if args.PrevLogIndex < len(rf.logs)-1 {
-		rf.logs = rf.logs[:args.PrevLogIndex+1]
+	if args.PrevLogIndex < len(rf.logs) { //copilot 给的是len -1,自我感觉不对
+		rf.logs = rf.logs[:args.PrevLogIndex+1] //右边开区间，所以要+1
 	}
 	rf.logs = append(rf.logs, args.Entries...)
 	// 5. 如果 leaderCommit > commitIndex，则将 commitIndex 更新为
@@ -366,6 +374,10 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	reply.Success = true
 	return
 
+}
+func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) bool {
+	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	return ok
 }
 
 // the tester doesn't halt goroutines created by Raft after each test,
@@ -397,6 +409,57 @@ func (rf *Raft) ticker() {
 		case <-rf.electionTimer.C:
 			// 选举超时，启动新一轮选举
 			rf.StartElection()
+		case <-rf.heartbeatTimer.C:
+			// 心跳超时，只有 Leader 会发送心跳
+			if rf.state == Leader {
+				// 发送心跳
+				// For each follower, send an empty AppendEntries as a heartbeat.
+				for i := range rf.peers {
+					if i == rf.me {
+						continue
+					}
+					// build args under lock then send without holding rf.mu
+					rf.mu.Lock()
+					term := rf.currentTerm
+					// Use last log index/term for PrevLog fields to keep heartbeats safe
+					lastIndex := len(rf.logs) - 1
+					prevTerm := 0
+					if lastIndex >= 0 {
+						prevTerm = rf.logs[lastIndex].Term
+					}
+					args := AppendEntriesArgs{
+						Term:         term,
+						LeaderId:     rf.me,
+						PrevLogIndex: lastIndex,
+						PrevLogTerm:  prevTerm,
+						Entries:      []LogEntry{},
+						LeaderCommit: rf.commitIndex,
+					}
+					rf.mu.Unlock()
+					// send asynchronously so leader isn't blocked by a slow follower
+					go func(server int, args AppendEntriesArgs) {
+						var reply AppendEntriesReply
+						ok := rf.sendAppendEntries(server, &args, &reply)
+						if !ok {
+							return
+						}
+						rf.mu.Lock()
+						defer rf.mu.Unlock()
+						// If follower's term is newer, step down
+						if reply.Term > rf.currentTerm {
+							rf.currentTerm = reply.Term
+							rf.state = Follower
+							rf.votedFor = -1
+							// reset election timer on stepping down
+							if rf.electionTimer != nil {
+								rf.electionTimer.Reset(randomizedElectionTimeout())
+							}
+						}
+					}(i, args)
+				}
+				// 重置心跳计时器
+				rf.heartbeatTimer.Reset(100 * time.Millisecond)
+			}
 		default:
 			// 其他情况，继续等待
 		}
@@ -532,6 +595,14 @@ func randomizedElectionTimeout() time.Duration {
 	const max = 400
 	// rand.Int63() % (max - min) + min
 	return time.Duration(min+(rand.Int63()%(max-min))) * time.Millisecond
+}
+
+// small helper for older Go versions
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // the service or tester wants to create a Raft server. the ports
