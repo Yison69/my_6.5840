@@ -341,6 +341,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.votedFor = -1
 		rf.state = Follower
 		// persist would be called here in full implementation
+		rf.persist()
 	}
 	// 2. 比较日志新旧：先计算本地最后一个日志的 index/term（小心空日志）
 	lastIndex := -1
@@ -438,6 +439,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	index = len(rf.logs)
 	term = rf.currentTerm
 	rf.logs = append(rf.logs, LogEntry{Term: term, Command: command})
+	rf.persist() // 持久化日志 for lab3C
 	// leader's own matchIndex/nextIndex should reflect the appended entry
 	if rf.state == Leader {
 		rf.matchIndex[rf.me] = len(rf.logs) - 1
@@ -484,7 +486,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.votedFor = -1
 		rf.state = Follower
 		// persist would be called here in full implementation
-		//rf.persist() //for lab3C
+		rf.persist() //for lab3C
 	}
 	// 3. 如果日志在 prevLogIndex 位置的任期号与 prevLogTerm 不匹配，拒绝
 	if args.PrevLogIndex >= len(rf.logs) {
@@ -513,7 +515,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.commitIndex = min(args.LeaderCommit, len(rf.logs)-1) //math.Min for float64
 	}
 	//for lab3C:
-	//rf.persist() // 持久化日志 for lab3C
+	rf.persist() // 持久化日志 for lab3C
 	reply.Term = rf.currentTerm
 	reply.Success = true
 	// reset election timer on successful append
@@ -720,6 +722,7 @@ func (rf *Raft) StartElection() {
 	rf.state = Candidate
 	rf.votedFor = rf.me
 	term := rf.currentTerm
+	rf.persist() //for lab3C
 	// compute last log index/term
 	lastIndex := -1
 	lastTerm := 0
@@ -768,7 +771,7 @@ func (rf *Raft) StartElection() {
 				rf.currentTerm = reply.Term
 				rf.state = Follower
 				rf.votedFor = -1
-				// rf.persist()
+				rf.persist()
 				rf.mu.Unlock()
 				replyCh <- false
 				return
