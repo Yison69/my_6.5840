@@ -18,14 +18,14 @@ package raft
 //
 
 import (
-	//	"bytes"
+	"bytes" //for lab3C
 	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob" //for lab3C
 	"6.5840/labrpc"
 )
 
@@ -221,19 +221,34 @@ func (rf *Raft) GetState() (int, bool) {
 // save Raft's persistent state to stable storage,
 // where it can later be retrieved after a crash and restart.
 // see paper's Figure 2 for a description of what should be persistent.
+// snapshots for lab3D
 // before you've implemented snapshots, you should pass nil as the
-// second argument to persister.Save().
+// second argument to persister.Save().//(第二个参数 nil 是为 3D 实验中的快照功能预留的，现在我们暂时忽略它)。
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
 func (rf *Raft) persist() {
 	// Your code here (3C).
 	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+	// 步骤 1: 创建一个内存中的“写入缓冲区”
+	w := new(bytes.Buffer)
+
+	// 步骤 2: 创建一个编码器，并指定它向我们的缓冲区写入
+	e := labgob.NewEncoder(w)
+
+	// 步骤 3: 依次对需要持久化的字段进行编码
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.logs)
+
+	// 步骤 4: 从缓冲区获取最终序列化完成的字节数据
+	raftstate := w.Bytes()
+
+	// 步骤 5: 将字节数据交给 Persister 对象进行真正的“保存”
+	//rf.persister 是实验框架提供给我们的一个对象，它模拟了稳定存储（比如硬盘）。我们不需要关心它的内部实现。
+	//我们只需要调用它的 Save() 方法，把我们刚刚精心准备好的 raftstate (字节切片) 交给它。
+	// Persister 会负责把这些字节数据“存起来”。
+
+	rf.persister.Save(raftstate, nil)
 }
 
 // restore previously persisted state.
@@ -243,17 +258,22 @@ func (rf *Raft) readPersist(data []byte) {
 	}
 	// Your code here (3C).
 	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var currentTerm int
+	var votedFor int
+	var logs []LogEntry
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&logs) != nil {
+		// 如果解码失败，可能意味着数据损坏，可以打印错误日志
+		fmt.Printf("[readPersist] server %d failed to decode persisted state\n", rf.me)
+	} else {
+		// 成功解码后，恢复状态
+		rf.currentTerm = currentTerm
+		rf.votedFor = votedFor
+		rf.logs = logs
+	}
 }
 
 // the service says it has created a snapshot that has
