@@ -496,6 +496,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	//rf.persist() // 持久化日志 for lab3C
 	reply.Term = rf.currentTerm
 	reply.Success = true
+	// reset election timer on successful append
+	rf.electionTimer.Reset(randomizedElectionTimeout())
 	return
 
 }
@@ -666,9 +668,11 @@ func (rf *Raft) ticker() {
 								}
 							}
 						} else {
-							// follower rejected due to log inconsistency: back off nextIndex
+							// follower rejected due to log inconsistency
+							// optimize backoff: try to find matching point faster
 							if rf.nextIndex[server] > 1 {
-								rf.nextIndex[server] = rf.nextIndex[server] - 1
+								// back off to half of current nextIndex, but not below 1
+								rf.nextIndex[server] = max(1, rf.nextIndex[server]/2)
 							}
 						}
 					}(i, args, nextIdx)
